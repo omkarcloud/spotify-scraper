@@ -31,13 +31,32 @@ from the web player), seeded recommendations (api.spotify.com answers 429
 to web tokens), per-country charts on the charts service (charts login —
 the country hub's chart playlists cover per-country Top Songs / Top 50).
 
-Market: Spotify derives it from the exit IP. Only audiobooks care
-(RestrictedContent outside the US), so `country` picks a proxy exit
-pinned to that country (config.spotify_proxy); None = the pod's egress.
+Market: Spotify derives it from the address that ASKS (the exit of the
+pathfinder call), not from the token: a token read in India answers
+audiobooks through a US exit, a token read in the US is RestrictedContent
+from India (2026-11-11). Only audiobooks care (RestrictedContent outside
+the US), so `country` picks the lane pinned to that market
+(config.spotify_exits); None = the pod's egress.
 
-FALLBACK HOOK: if pathfinder ever starts refusing server IPs (403 / 429 on
-every call), escalate the way g2 does: add a patchright pool with flag
-"spotify" to config.CHROME_POOLS, open https://open.spotify.com/ in it and
+Egress since 2026-11-11 (two lanes, each with its own block state; the
+numbers are in config.py's Spotify block):
+  * audiobooks: the shared gateway (config.SPOTIFY_AUDIOBOOK_EXIT =
+    "gateway", exit_gateway.py: US addresses, a fresh one on nearly every
+    request) instead of the US residential exit every audiobook call rode
+    before. That residential exit stays behind it: for
+    config.SPOTIFY_BLOCK_COOLDOWN seconds after the gateway is refused
+    (403 / 429 / non-JSON), for the LAST retry of a call the gateway keeps
+    failing, and for a second opinion on any answer the gateway brings back
+    with RestrictedContent in it (it decides; the lane does not move).
+  * everything else: the pod's own IP; after a refusal the lane rides the
+    gateway for the cooldown (config.SPOTIFY_FALLBACK_EXIT; before, the
+    retries stayed on the refused IP). No residential exit behind it unless
+    config.SPOTIFY_FALLBACK_PROXY_COUNTRY names one.
+
+FALLBACK HOOK: if pathfinder ever starts refusing server IPs AND the
+gateway (403 / 429 on every call), escalate the way g2 does: add a
+patchright pool with flag "spotify" to config.CHROME_POOLS, open
+https://open.spotify.com/ in it and
 run the same GETs through the in-page fetch (patchright_driver.FetchResponse)
 so they carry the real browser's TLS and cookies. Not built: dead code
 while plain HTTP works.
@@ -50,18 +69,21 @@ Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
 """
 import base64
 import json
+import fastjson
 import os
 import re
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+import egress
 from scraper_errors import BadRequest, Blocked, NotFound, UpstreamError
 from spotify import ops
+from scraper_utils import debug, fanout, sessions as sessions_utils
 
 SITE = "https://open.spotify.com"
 PATHFINDER = "https://api-partner.spotify.com/pathfinder/v1/query"
@@ -79,7 +101,6 @@ TOKEN_EMBED_URL = SITE + "/embed/track/4uLU6hMCjMI75M1A2tKUQC"
 
 PAGE_HEADERS = {
     "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "accept-language": "en-US,en;q=0.9",
 }
 _NEXT_DATA_RE = re.compile(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', re.S)
 _MANIFEST_RE = re.compile(r'<script id="__CDN_FILE_URLS__" type="text/plain">([^<]+)</script>')
@@ -109,13 +130,50 @@ class _HashRejected(SpotifyUpstreamError):
     """PersistedQueryNotFound: this operation's hash is stale."""
 
 
-# ---- sessions (one per worker thread and exit) ---------------------------------
+class _MarketLocked(SpotifyUpstreamError):
+    """RestrictedContent in an answer the gateway exit fetched for a
+    market-pinned lane: asked again on the residential exit behind it."""
+
+
+# ---- sessions (one per worker thread and lane) ---------------------------------
+# A lane is an exit key: "" = everything but audiobooks, "us" = the lane
+# pinned to that market (audiobooks). Each lane walks its own exits
+# (config.spotify_exits) and keeps its own block state: a refused lane moves
+# one step down for config.SPOTIFY_BLOCK_COOLDOWN seconds, then goes back to
+# its first exit.
+#   ""    the pod's own IP -> the gateway exit (config.SPOTIFY_FALLBACK_EXIT)
+#   "us"  the gateway exit (config.SPOTIFY_AUDIOBOOK_EXIT) -> a US residential
+#         exit; before 2026-11-11 always the residential exit
 
 _local = threading.local()
+_fallback = {}                  # exit key -> {"until": time the lane goes back to its first exit, "step": the step it rides until then}
+_fallback_lock = threading.Lock()
 
 
 def exit_key(country=None):
-    return (country or config.SPOTIFY_PROXY_COUNTRY or "").lower()
+    return (country or "").lower()
+
+
+def _lane(key):
+    return config.spotify_exits(key or None)
+
+
+def _gateway_step(key, step):
+    """True when step `step` of the lane is the gateway exit with another
+    exit configured behind it."""
+    exits = _lane(key)
+    return step < len(exits) - 1 and bool(config.gateway_exit(exits[step]))
+
+
+def _step(key=""):
+    """The step of its lane a session built NOW rides: 0 = the lane's first
+    exit, 1, 2 = the ones behind it while the lane's cooldown runs; one
+    step past the gateway for the last retry of a call (_retrying)."""
+    state = _fallback.get(key)
+    step = state["step"] if state and time.time() < state["until"] else 0
+    if getattr(_local, "past_gateway", None) == key and _gateway_step(key, step):
+        step += 1
+    return step
 
 
 def _sessions():
@@ -128,35 +186,58 @@ def _sessions():
 def _session(country=None):
     key = exit_key(country)
     sess = _sessions().get(key)
+    step = _step(key)
+    if sess is not None and getattr(sess, "_sp_step", 0) != step:
+        _drop_session(country)          # a session follows its lane's step
+        sess = None
     if sess is None:
-        from curl_cffi import requests as curl_requests
-        sess = curl_requests.Session(impersonate=IMPERSONATE)
-        proxy = config.spotify_proxy(key or None)
-        if proxy:
-            sess.proxies = {"http": proxy, "https": proxy}
+        proxy = config.spotify_proxy(key or None, step)
+        # None (direct), a proxy URL, or the gateway exit ("gateway")
+        sess = egress.new_session(proxy, impersonate=IMPERSONATE)
+        sess.headers["accept-language"] = egress.accept_language(proxy)   # the exit's language
+        sess._sp_step = step
         _sessions()[key] = sess
     return sess
 
 
 def _drop_session(country=None):
     sess = _sessions().pop(exit_key(country), None)
-    if sess is not None:
-        try:
-            sess.close()
-        except Exception:
-            pass
+    sessions_utils.close_quietly(sess)
+
+
+def _note_block(country=None):
+    """The exit this thread's session of the lane rides was refused (403 /
+    429 / a non-JSON body): the lane's new sessions move one step down for
+    a cooldown (on the last step they stay there, each on a fresh exit), and
+    its token is read again on the new exit. No-op for a one-exit lane."""
+    key = exit_key(country)
+    last = len(_lane(key)) - 1
+    if last < 1:
+        return
+    own = getattr(_sessions().get(key), "_sp_step", _step(key))
+    state = _fallback.get(key)
+    if getattr(_local, "past_gateway", None) == key and own > (
+            state["step"] if state and time.time() < state["until"] else 0):
+        # the exit borrowed behind the gateway for this call's last retry
+        # (_retrying) was refused: no verdict on the gateway, the lane's step stays
+        return
+    step = min(own + 1, last)
+    with _fallback_lock:
+        state = _fallback.setdefault(key, {"until": 0.0, "step": 0})
+        if time.time() >= state["until"] or step > state["step"]:
+            state["step"] = step
+        state["until"] = time.time() + config.SPOTIFY_BLOCK_COOLDOWN
+        step = state["step"]
+    # how often each step is refused is the number to watch
+    print(f"spotify: exit refused, {key or 'main'} sessions on step {step} ({_lane(key)[step]}) "
+          f"for {config.SPOTIFY_BLOCK_COOLDOWN} s")
+    with _token_lock:
+        _tokens.pop(key, None)
 
 
 def dump_debug(name, text):
     """Write a raw response to $SPOTIFY_DEBUG_DIR/<name>.txt."""
-    dbg = os.environ.get("SPOTIFY_DEBUG_DIR", "")
-    if dbg and text:
-        try:
-            os.makedirs(dbg, exist_ok=True)
-            with open(os.path.join(dbg, name + ".txt"), "w") as f:
-                f.write(text)
-        except OSError:
-            pass
+    debug.dump("SPOTIFY_DEBUG_DIR", name, text)
 
 
 # ---- anonymous access token (read from an embed page) -----------------------------
@@ -167,7 +248,7 @@ def next_data(html):
     if not match:
         return {}
     try:
-        return json.loads(match.group(1))
+        return fastjson.loads(match.group(1))
     except ValueError:
         return {}
 
@@ -218,7 +299,6 @@ def access_token(country=None, force=False):
 def _auth_headers(country=None):
     return {
         "accept": "application/json",
-        "accept-language": "en-US,en;q=0.9",
         "authorization": f"Bearer {access_token(country)}",
         "app-platform": "WebPlayer",
         "spotify-app-version": CLIENT_VERSION,
@@ -253,18 +333,25 @@ def discover_hash(operation, country=None):
         if now - _discovered_at.get(operation, 0) < DISCOVERY_INTERVAL:
             return None
         _discovered_at[operation] = now
+    # A hash is the same in every market: the shell and its chunks are read
+    # on the main lane (the pod's own IP), never through a market lane's
+    # gateway exit (the chunks sit on a CDN host of their own).
+    country = None
     sess = _session(country)
     try:
         shell = sess.get(SITE + "/", headers=PAGE_HEADERS, timeout=TIMEOUT).text or ""
         match = _MANIFEST_RE.search(shell)
-        manifest = json.loads(base64.b64decode(match.group(1))) if match else {}
+        manifest = fastjson.loads(base64.b64decode(match.group(1))) if match else {}
     except Exception:
         return None
     urls = [u for u in manifest.values() if isinstance(u, str) and u.endswith(".js")]
 
     def scan(url):
+        # runs on a fan-out worker: that thread's own session, never the
+        # caller's (a curl handle must not be shared across threads)
         try:
-            return find_hash(sess.get(url, headers={"accept": "*/*"}, timeout=TIMEOUT).text, operation)
+            return find_hash(_session(country).get(url, headers={"accept": "*/*"}, timeout=TIMEOUT).text,
+                             operation)
         except Exception:
             return None
 
@@ -309,35 +396,55 @@ def _json(resp, label):
 def _retrying(do, country, label):
     """Run do(headers) under the retry policy: transport errors / 5xx /
     blocks retry with backoff on a fresh session; a 401 re-reads the token
-    once (not counted as an attempt); 400/404 raise immediately."""
+    once (not counted as an attempt); 400/404 raise immediately. A block
+    moves the lane one exit down (_note_block); while the lane rides the
+    gateway exit the LAST retry of a call rides the exit behind it (the
+    residential one), for that call only: a gateway failure then costs
+    latency, not the call."""
     token_refreshed = False
     last = None
     attempt = 0
-    while attempt < config.MAX_RETRIES:
-        attempt += 1
-        try:
-            return do(_auth_headers(country))
-        except _TokenRejected as e:
-            last = e
-            if token_refreshed:
-                break
-            token_refreshed = True
-            access_token(country, force=True)
-            attempt -= 1
-            continue
-        except _HashRejected:
-            raise
-        except SpotifyUpstreamError as e:
-            last = e
-            _drop_session(country)
-        except Exception as e:  # curl transport errors
-            if isinstance(e, (SpotifyBadRequest, SpotifyNotFound)):
+    _local.past_gateway = None
+    try:
+        while attempt < config.MAX_RETRIES:
+            attempt += 1
+            try:
+                return do(_auth_headers(country))
+            except _TokenRejected as e:
+                last = e
+                if token_refreshed:
+                    break
+                token_refreshed = True
+                access_token(country, force=True)
+                attempt -= 1
+                continue
+            except _HashRejected:
                 raise
-            last = SpotifyUpstreamError(f"{label} request failed: {type(e).__name__}: {e}")
-            _drop_session(country)
-        if attempt < config.MAX_RETRIES:
-            time.sleep(config.RETRY_BACKOFF * attempt)
-    raise last
+            except _MarketLocked as e:
+                # the gateway's address may not have counted as the lane's
+                # market: this call again on the exit behind it (which
+                # decides), without moving the lane
+                last = e
+                _local.past_gateway = exit_key(country)
+                _drop_session(country)
+                continue
+            except SpotifyUpstreamError as e:
+                last = e
+                if isinstance(e, SpotifyBlocked):
+                    _note_block(country)
+                _drop_session(country)
+            except Exception as e:  # curl transport errors
+                if isinstance(e, (SpotifyBadRequest, SpotifyNotFound)):
+                    raise
+                last = SpotifyUpstreamError(f"{label} request failed: {type(e).__name__}: {e}")
+                _drop_session(country)
+            if attempt < config.MAX_RETRIES:
+                # read by _step() for the session built next
+                _local.past_gateway = exit_key(country) if attempt + 1 == config.MAX_RETRIES else None
+                time.sleep(config.RETRY_BACKOFF * attempt)
+        raise last
+    finally:
+        _local.past_gateway = None      # _session() rebuilds on the lane's own step for the next call
 
 
 def _graphql_errors(body, operation):
@@ -365,9 +472,13 @@ def pathfinder(operation, variables, country=None):
         def do(headers):
             query = dict(params, extensions=json.dumps(
                 {"persistedQuery": {"version": 1, "sha256Hash": sha}}, separators=(",", ":")))
-            resp = _session(country).get(PATHFINDER, params=query, headers=headers, timeout=TIMEOUT)
+            sess = _session(country)
+            resp = sess.get(PATHFINDER, params=query, headers=headers, timeout=TIMEOUT)
             _classify(resp, operation)
             body = _json(resp, operation)
+            if country and '"RestrictedContent"' in (resp.text or "") \
+                    and _gateway_step(exit_key(country), getattr(sess, "_sp_step", 0)):
+                raise _MarketLocked(f"{operation}: market-restricted content through the gateway exit")
             data = body.get("data") if isinstance(body, dict) else None
             if data is None:
                 _graphql_errors(body if isinstance(body, dict) else {}, operation)
@@ -415,6 +526,8 @@ def charts_overview():
         except Exception as e:
             last = e if isinstance(e, SpotifyUpstreamError) else \
                 SpotifyUpstreamError(f"{label} failed: {type(e).__name__}: {e}")
+            if isinstance(last, SpotifyBlocked):
+                _note_block()            # the retry rides the lane's next exit
             _drop_session()
         if attempt < config.MAX_RETRIES:
             time.sleep(config.RETRY_BACKOFF * attempt)
@@ -451,6 +564,24 @@ def expand_short_link(link):
     return target
 
 
+# Long-lived pools (2026-10-23): their threads keep their thread-local curl
+# sessions — and the sticky exits behind them — between requests. The
+# per-call executor they replace opened fresh sessions/exits for every
+# fan-out and threw them away when the call returned. Two levels: a fan-out
+# running inside a fan-out goes to the second pool, so it neither waits on
+# the workers it occupies (deadlock) nor loses its parallelism; a third
+# level runs inline.
+_pools = (ThreadPoolExecutor(max_workers=FANOUT_WORKERS * 4, thread_name_prefix="spotify-fanout-0"),
+          ThreadPoolExecutor(max_workers=FANOUT_WORKERS * 4, thread_name_prefix="spotify-fanout-1"))
+
+
+def _windowed(fns, workers):
+    """Run `fns` on the pool for this nesting level, at most `workers` at a
+    time; results align with `fns`. The first failure (in `fns` order)
+    propagates once the callables already started have finished."""
+    return fanout.windowed(_pools, "spotify-fanout", fns, workers)
+
+
 def run_parallel(fns, workers=FANOUT_WORKERS):
     """Run zero-arg callables in parallel; results align with `fns`.
     Exceptions propagate from the first failing call."""
@@ -458,9 +589,7 @@ def run_parallel(fns, workers=FANOUT_WORKERS):
         return []
     if len(fns) == 1:
         return [fns[0]()]
-    with ThreadPoolExecutor(max_workers=min(workers, len(fns))) as ex:
-        futures = [ex.submit(fn) for fn in fns]
-        return [f.result() for f in futures]
+    return _windowed(fns, workers)
 
 
 if __name__ == "__main__":

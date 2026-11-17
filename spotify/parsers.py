@@ -30,6 +30,8 @@ Upstream fields dropped on purpose (and why):
 import html as _html
 import re
 from datetime import datetime, timezone
+from scraper_utils.values import to_int
+from scraper_utils.dates import iso_utc as iso_datetime
 
 SITE = "https://open.spotify.com"
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -51,13 +53,6 @@ def clean(value):
     if isinstance(value, str):
         value = value.strip()
     return None if value in ("", [], {}, None) else value
-
-
-def to_int(value):
-    try:
-        return int(value) if value not in (None, "") else None
-    except (TypeError, ValueError):
-        return None
 
 
 def to_float(value, digits=None):
@@ -213,20 +208,6 @@ def image_sources(obj, *keys):
             first = block["items"][0] if block["items"] else None
             if isinstance(first, dict) and first.get("sources"):
                 return images(first["sources"])
-    return None
-
-
-def iso_datetime(value):
-    """Any ISO string -> UTC 'YYYY-MM-DDTHH:MM:SSZ' (offsets converted)."""
-    if not value:
-        return None
-    text = str(value).replace("Z", "+00:00")
-    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M%z", "%Y-%m-%dT%H:%M:%S.%f%z"):
-        try:
-            parsed = datetime.strptime(text, fmt)
-            return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        except ValueError:
-            continue
     return None
 
 

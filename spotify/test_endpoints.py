@@ -285,3 +285,47 @@ def test_route_examples_validate():
     _example("/spotify/concerts/nearby", schemas.ConcertsNearbySchema, location='Los Angeles')
     _example("/spotify/concerts/locations", schemas.ConcertLocationsSchema, query='los angeles')
     _example("/spotify/resolve", schemas.ResolveSchema, link='https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b')
+
+
+# ---- discover_hash: every scanning worker uses its own thread's session ----------
+
+def test_discover_hash_scans_on_each_workers_own_session(monkeypatch):
+    """The manifest chunks are scanned on run_parallel workers; each scan
+    must take the session of the thread it runs on (a curl handle must not
+    cross threads — until 2026-10-23 the caller's session was shared)."""
+    import base64
+    import threading
+    sha = "a" * 64
+    manifest = {f"chunk{i}": f"https://open.spotifycdn.com/cdn/build/web-player/chunk{i}.js" for i in range(8)}
+    shell = ('<script id="__CDN_FILE_URLS__" type="text/plain">'
+             + base64.b64encode(json.dumps(manifest).encode()).decode() + "</script>")
+
+    class Resp:
+        def __init__(self, text):
+            self.text = text
+
+    class Session:
+        def __init__(self):
+            self.owner = threading.get_ident()
+
+        def get(self, url, headers=None, timeout=None):
+            assert threading.get_ident() == self.owner, "session used off its owning thread"
+            if url.endswith("/"):
+                return Resp(shell)
+            return Resp(f'"queryX","query","{sha}"' if url.endswith("chunk5.js") else "")
+
+    sessions = {}
+    lock = threading.Lock()
+
+    def thread_session(country=None):
+        with lock:
+            return sessions.setdefault(threading.get_ident(), Session())
+
+    monkeypatch.setattr(fetch, "_session", thread_session)
+    monkeypatch.setitem(fetch._discovered_at, "queryX", 0)
+    fetch._hashes.pop("queryX", None)
+    try:
+        assert fetch.discover_hash("queryX") == sha
+    finally:
+        fetch._hashes.pop("queryX", None)
+    assert len(sessions) >= 2, "chunk scans fanned out onto worker threads with their own sessions"

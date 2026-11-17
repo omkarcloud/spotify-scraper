@@ -27,6 +27,17 @@ SPOTIFY_PROXY_COUNTRY = None
 SPOTIFY_AUDIOBOOK_COUNTRY = None
 
 
-def spotify_proxy(country=None):
+def spotify_proxy(country=None, *args, **kwargs):
     """Proxy URL for a new session (None = direct)."""
     return os.environ.get("SPOTIFY_PROXY") or None
+
+
+# ---- added by the sync: defaults for a direct run ----
+SPOTIFY_BLOCK_COOLDOWN = 900
+def gateway_exit(exit=None):
+    return None
+
+
+def spotify_exits(country=None):
+    return ()
+
